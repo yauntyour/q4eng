@@ -28,6 +28,7 @@
 #include "engine/engine.hpp"
 #include "nlohmann/json.hpp"
 #include "servic.hpp"
+#include "tokenizer/tokenizer.hpp"
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -117,81 +118,6 @@ std::string hold_tool_prefix(std::string s, const std::string& tag) {
     return s;
 }
 
-// ---------------- persistent tokenizer daemon ----------------
-class Tokd {
-public:
-    ~Tokd() {
-        if (stdin_w_) CloseHandle(stdin_w_);
-        if (stdout_r_) CloseHandle(stdout_r_);
-        if (pi_.hProcess) {
-            TerminateProcess(pi_.hProcess, 0);
-            CloseHandle(pi_.hThread);
-            CloseHandle(pi_.hProcess);
-        }
-    }
-
-    bool start(const std::string& python, const std::string& script, const std::string& model_dir) {
-        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-        HANDLE stdin_r = nullptr, stdout_w = nullptr;
-        if (!CreatePipe(&stdin_r, &stdin_w_, &sa, 0)) return false;
-        if (!CreatePipe(&stdout_r_, &stdout_w, &sa, 0)) return false;
-        SetHandleInformation(stdin_w_, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(stdout_r_, HANDLE_FLAG_INHERIT, 0);
-        std::string cmd = "\"" + python + "\" -u \"" + script + "\" \"" + model_dir + "\"";
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = stdin_r;
-        si.hStdOutput = stdout_w;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-        BOOL ok = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                                 nullptr, nullptr, &si, &pi_);
-        CloseHandle(stdin_r);
-        CloseHandle(stdout_w);
-        if (!ok) return false;
-        json r = call(json{{"op", "ping"}});
-        return r.value("pong", false);
-    }
-
-    json call(const json& req) {
-        std::lock_guard<std::mutex> lk(mu_);
-        std::string line = req.dump();
-        line.push_back('\n');
-        DWORD wrote = 0;
-        if (!WriteFile(stdin_w_, line.data(), (DWORD)line.size(), &wrote, nullptr) ||
-            wrote != line.size())
-            return {{"error", "tokd write failed"}};
-        std::string resp;
-        if (!read_line(resp)) return {{"error", "tokd read failed"}};
-        try {
-            return json::parse(resp);
-        } catch (...) {
-            return {{"error", "tokd bad json"}};
-        }
-    }
-
-private:
-    bool read_line(std::string& out) {
-        for (;;) {
-            auto pos = buf_.find('\n');
-            if (pos != std::string::npos) {
-                out = buf_.substr(0, pos);
-                buf_.erase(0, pos + 1);
-                return true;
-            }
-            char tmp[4096];
-            DWORD got = 0;
-            if (!ReadFile(stdout_r_, tmp, sizeof(tmp), &got, nullptr) || got == 0) return false;
-            buf_.append(tmp, got);
-        }
-    }
-
-    HANDLE stdin_w_ = nullptr, stdout_r_ = nullptr;
-    PROCESS_INFORMATION pi_{};
-    std::mutex mu_;
-    std::string buf_;
-};
-
 // ---------------- request job ----------------
 struct Job {
     std::string id;
@@ -223,7 +149,7 @@ struct Job {
 
 struct ServerState {
     Qwen4Engine* engine = nullptr;
-    Tokd* tokd = nullptr;
+    std::unique_ptr<BPETokenizer> tok;
     std::string model_id = "qwen4-35b-a3b";
     std::string api_key;
     int default_max_new = 4096;
@@ -471,8 +397,7 @@ static const char* kDefaultConfig = R"Q4CFG(
     "stop": []
   },
   "tokenizer": {
-    "python": "python",
-    "tokd_script": ""
+    "json": ""
   },
   "ids": {
     "vision_start": 248053,
@@ -811,9 +736,9 @@ static std::string normalize_effort(const std::string& raw) {
     return "";  // unknown: keep the current value
 }
 
-bool build_prompt(const json& req, Qwen4Engine& engine, Tokd& tokd, std::vector<int32_t>& ids,
-                  std::string& err, std::string& img_tmp, std::string& effort_out,
-                  std::string& head_text) {
+bool build_prompt(const json& req, Qwen4Engine& engine, BPETokenizer& tok,
+                  std::vector<int32_t>& ids, std::string& err, std::string& img_tmp,
+                  std::string& effort_out, std::string& head_text) {
     head_text.clear();
     // Effort is client-controlled. No request value -> official template default ("high").
     std::string effort = "high";
@@ -939,13 +864,11 @@ bool build_prompt(const json& req, Qwen4Engine& engine, Tokd& tokd, std::vector<
     s += g_prompt.assistant_prefix + g_prompt.think_open;
     if (effort == "off") s += g_prompt.think_close;
 
-    json enc = tokd.call(json{{"op", "encode"}, {"text", s}});
-    if (!enc.contains("ids")) {
-        err = "tokenizer error: " + enc.value("error", "unknown");
+    ids = tok.encode(s);
+    if (ids.empty() && !s.empty()) {
+        err = "tokenizer encode failed";
         return false;
     }
-    ids.clear();
-    for (auto& v : enc["ids"]) ids.push_back(v.get<int32_t>());
     if (img_tokens > 0) {
         bool has_start = false, has_end = false, has_img = false;
         for (auto id : ids) {
@@ -986,8 +909,8 @@ static void worker_loop() {
             json req = job->req;
             std::vector<int32_t> ids;
             std::string effort, head_text;
-            bool built =
-                build_prompt(req, *g.engine, *g.tokd, ids, err, img_tmp, effort, head_text);
+            bool built = build_prompt(req, *g.engine, *g.tok, ids, err, img_tmp, effort,
+                                      head_text);
             if (!img_tmp.empty()) {
                 std::error_code ec;
                 fs::remove(img_tmp, ec);
@@ -1031,13 +954,10 @@ static void worker_loop() {
                         }
                     std::vector<int32_t> head_ids;
                     if (!mm_prompt && g_prefix_budget > 0 && !head_text.empty()) {
-                        json h = g.tokd->call(json{{"op", "encode"}, {"text", head_text}});
-                        if (h.contains("ids")) {
-                            for (auto& v : h["ids"]) head_ids.push_back(v.get<int32_t>());
-                            if (head_ids.size() > ids.size() ||
-                                !std::equal(head_ids.begin(), head_ids.end(), ids.begin()))
-                                head_ids.clear();
-                        }
+                        head_ids = g.tok->encode(head_text);
+                        if (head_ids.size() > ids.size() ||
+                            !std::equal(head_ids.begin(), head_ids.end(), ids.begin()))
+                            head_ids.clear();
                     }
                     size_t reuse = 0;
                     if (!mm_prompt && g_prefix_budget > 0) {
@@ -1109,11 +1029,7 @@ static void worker_loop() {
                             break;
                         }
                         outp.push_back(next);
-                        json d = g.tokd->call(json{{"op", "decode"}, {"ids", outp}});
-                        if (d.contains("error"))
-                            throw std::runtime_error("tokenizer decode failed: " +
-                                                     d["error"].dump());
-                        full_text = d.value("text", "");
+                        full_text = g.tok->decode(outp);
                         std::string reasoning, content;
                         split_think_text(full_text, effort != "off", g_prompt.think_open,
                                          g_prompt.think_close, effort != "off", reasoning, content);
@@ -1334,8 +1250,7 @@ int main(int argc, char** argv) {
     if (g_prefix_pin_cap > g_prefix_budget) g_prefix_pin_cap = g_prefix_budget;
     g_prefix_ttl_sec = std::max(0, jint(cfg, "server", "prefix_cache_ttl_sec", 900));
     std::string event_log = jstr(cfg, "server", "event_log", "");
-    std::string python = jstr(cfg, "tokenizer", "python", "python");
-    std::string tokd_override = jstr(cfg, "tokenizer", "tokd_script", "");
+    std::string tok_json_override = jstr(cfg, "tokenizer", "json", "");
     g_prompt.effort_template = jstr(cfg, "prompt", "effort_template", g_prompt.effort_template);
     g_prompt.system_prompt = jstr(cfg, "prompt", "system_prompt", "");
     g_prompt.assistant_prefix = jstr(cfg, "prompt", "assistant_prefix", g_prompt.assistant_prefix);
@@ -1373,7 +1288,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new") {
             g.default_max_new = std::stoi(next());
             g_sampling.max_tokens = g.default_max_new;
-        } else if (a == "--python") python = next();
+        } else if (a == "--tokenizer") tok_json_override = next();
         else if (a == "--no-warmup") warmup = false;
         else if (a == "--help") {
             std::printf(
@@ -1383,7 +1298,7 @@ int main(int argc, char** argv) {
                 "  --model DIR --host H --port N --ctx N --cache-gb N --max-image-pixels N\n"
                 "  --queue N --api-key KEY --event-log FILE --model-id NAME\n"
                 "  --max-new N (0 = generate until EOS or context full)\n"
-                "  --python PATH --no-warmup\n");
+                "  --tokenizer FILE --no-warmup\n");
             return 0;
         }
     }
@@ -1397,24 +1312,35 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[serve] event log: %s\n", p.string().c_str());
     }
 
-    fs::path tokd_path;
-    if (!tokd_override.empty()) {
-        fs::path p = fs::path(tokd_override);
-        if (p.is_relative()) p = exe_dir / p;
-        if (fs::exists(p)) tokd_path = fs::absolute(p);
-    }
-    if (tokd_path.empty()) {
-        for (auto c : {exe_dir / "tools" / "tokd.py", fs::path("tools/tokd.py")}) {
+    fs::path tok_json;
+    if (!tok_json_override.empty()) {
+        fs::path p = fs::path(tok_json_override);
+        if (p.is_relative()) p = fs::path(model_dir) / p;
+        if (!fs::exists(p)) {
+            std::fprintf(stderr, "tokenizer.json not found: %s\n", p.string().c_str());
+            return 2;
+        }
+        tok_json = p;
+    } else {
+        for (auto c : {fs::path(model_dir) / "tokenizer-compat" / "tokenizer.json",
+                       fs::path(model_dir) / "tokenizer.json"}) {
             if (fs::exists(c)) {
-                tokd_path = fs::absolute(c);
+                tok_json = c;
                 break;
             }
         }
     }
-    if (tokd_path.empty()) {
-        std::fprintf(stderr, "cannot find tools/tokd.py\n");
+    if (tok_json.empty()) {
+        std::fprintf(stderr, "cannot find tokenizer.json under %s\n", model_dir.c_str());
         return 2;
     }
+    g.tok = std::make_unique<BPETokenizer>();
+    if (!g.tok->load(tok_json.string())) {
+        std::fprintf(stderr, "failed to load tokenizer: %s\n", tok_json.string().c_str());
+        return 2;
+    }
+    std::fprintf(stderr, "[serve] tokenizer: %s (vocab=%zu)\n", tok_json.string().c_str(),
+                 g.tok->vocab_size());
 
     std::fprintf(stderr,
                  "[serve] config: %s\n[serve] model=%s ctx=%d chunk=%d cache=%dGB "
@@ -1446,11 +1372,6 @@ int main(int argc, char** argv) {
             engine.prefill(ids);
             engine.sample(true, 1.f, 20, 0.95f, nullptr);
             std::fprintf(stderr, "[serve] warmup done\n");
-        }
-        g.tokd = new Tokd();
-        if (!g.tokd->start(python, tokd_path.string(), model_dir)) {
-            std::fprintf(stderr, "tokenizer daemon failed to start\n");
-            return 2;
         }
 
         worker = std::thread(worker_loop);

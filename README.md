@@ -26,6 +26,9 @@ tool calls, reasoning split, streaming and KV-prefix reuse.
   built-in TTL reaper (`prefix_cache_ttl_sec`, default 900 s).
 - **Fused decode kernels**: MoE gate/up merge, grouped down, fused accumulate
   (per-layer launches 20 → 4).
+- **Built-in tokenizer**: header-only BPE that loads `tokenizer.json` directly —
+  the exact Qwen pre-tokenizer regex plus byte-level merges, batch-equivalent to
+  the HF `tokenizers` output on 21k regression/fuzz cases. No Python, no daemon.
 
 Measured on an RTX 5060 Ti 16 GB (sm_120) with 8 GB expert cache:
 
@@ -45,7 +48,6 @@ Design notes, numerical comparisons and the optimization log live in
 - Visual Studio 2026 (v145 toolset) + CUDA 13.x with an `sm_120`-capable nvcc
 - CMake ≥ 3.20
 - GPU with ≥ 16 GB VRAM recommended; 32 GB system RAM
-- Python 3.10+ for the tokenizer daemon (`tools/tokd.py`)
 
 Other GPU architectures work by setting `CMAKE_CUDA_ARCHITECTURES`
 accordingly (e.g. `89` for Ada, `90` for Hopper).
@@ -130,6 +132,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 q4chat --model weights --chat          # interactive chat
 q4chat --model weights --text "..."    # single completion
 q4chat --model weights --prefix-test   # snapshot restore + 1 decode must be bit-identical
+q4chat --model weights --tokenizer FILE
 q4info --model weights                 # introspect Q4E metadata
 ```
 
@@ -140,8 +143,9 @@ src/engine/     CUDA kernels, GDN, attention, MoE LRU, vision tower, snapshots
 src/server/     q4serve (OpenAI-compatible HTTP/SSE server)
 src/cli/        q4chat
 src/tools/      q4info
+src/tokenizer/  header-only Qwen BPE tokenizer (tokenizer.json)
 third_party/    standalone Asio, nlohmann/json, stb, boost-compat shim
-tools/          Q4E packer, INT4 expert quantizer, tokenizer daemon, reference scripts
+tools/          Q4E packer, INT4 expert quantizer, reference scripts
 docs/           design notes + upstream qwen4_moe architecture sources
 ```
 

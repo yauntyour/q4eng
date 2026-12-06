@@ -519,7 +519,7 @@ CLI 参数可覆盖配置。配置文件覆盖全部关键参数：
 | `server` | `host/port/api_key/queue_size/event_log` | 监听地址、并发队列上限、Bearer 校验、JSONL 事件日志（相对 exeDir） |
 | `prompt` | `effort_template/default_effort/system_prompt/assistant_prefix/think_open/think_close` | 系统提示词模板（`{effort}`）、默认思考强度、附加 system prompt、Qwen4 `<think>` 前缀 |
 | `sampling` | `temperature/top_p/top_k/max_tokens/stop` | 请求未指定时的默认采样与停止串 |
-| `tokenizer` | `python/tokd_script` | 持久化 tokenizer 守护进程（默认 `tools/tokd.py`） |
+| `tokenizer` | `json` | tokenizer.json 路径（空 = `<model>/tokenizer-compat/tokenizer.json`，回退 `<model>/tokenizer.json`） |
 | `ids` | `vision_start/vision_end/image/eos/im_end` | 特殊 token 校验与结束判断 |
 
 接口：
@@ -616,6 +616,18 @@ token，这些 token 以 `delta.reasoning_content` 实时流式返回；UI 的"�
   输出文本不变；层内 GPU 25–30ms，其中专家换入约 4–8ms（21–39 miss/token）。
 - PLE 的 ngram 行 FP8→BF16 转换在多 token 预填时按 4 线程并行；KV 在预填前按 prompt 总长
   一次性扩容，避免分块中途扩容拷贝。
+
+**原生分词器（2026-12-07）**
+- 新增 `src/tokenizer/{tokenizer,unicode}.hpp`：直接加载 `tokenizer.json`，逐分支精确实现
+  Qwen Split 正则（大小写缩写、`\s*[\r\n]+` 回溯、标点尾随 CRLF、`\s+(?!\S)` 留尾空格），
+  只在真实 `added_tokens` 边界切分；byte-level BPE 以 token id 对建 rank 表 + 最小堆合并，
+  长文 O(n log n)。
+- `q4serve`/`q4chat` 移除 Python daemon 与 `tok.py` 子进程：tokenizer 路径默认
+  `<model>/tokenizer-compat/tokenizer.json`（回退 `<model>/tokenizer.json`），
+  `tokenizer.json` 配置项/`--tokenizer` 可覆盖；服务端启动打印 vocab 大小。
+- 对拍 HF `tokenizers`：21,281 条用例（3,000 随机混排 + 18,247 空白/标点/特殊 token
+  边界穷举）encode ids 与 decode 文本全部一致；100k 中文字符 174,953 ids 编码 39ms
+  （HF 91ms）。
 
 未纳入本轮（收益/成本或前提不足）：CUDA Graph（解码专家槽指针逐 token 变化，需大改 MoE
 调度）、KV FP8（当前上下文长度下带宽非瓶颈，仅省内存）、INT4 tensor-core 预填、连续批处理、
