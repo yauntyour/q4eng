@@ -1,0 +1,35 @@
+q4eng — Qwen4-35B-A3B inference engine
+Copyright 2026 yauntyour
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+Upstream model and weights
+--------------------------
+Qwen4-35B-A3B is developed by the Qwen team, Alibaba Cloud, and is
+distributed under the Apache License 2.0:
+  - https://huggingface.co/Qwen/Qwen4-35B-A3B
+  - https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8
+
+The Q4E-format weights published at
+  https://huggingface.co/Yauntyours/Qwen4-35B-A3B-Q4E
+are a quantized derivative of Qwen/Qwen4-35B-A3B-FP8 (INT8 per-row core,
+INT4 experts, FP8 n-gram table) and are distributed under the same
+Apache License 2.0. They are provided without any warranty; see the
+model card for details.
+
+Architecture reference sources
+------------------------------
+The files under docs/ named modeling_qwen4_moe.py, modular_qwen4_moe.py,
+configuration_qwen4_moe.py and vision_utils.py are copies from the
+huggingface/transformers repository (Apache License 2.0) and are included
+for architecture reference only.
+
+Third-party components
+----------------------
+See THIRD_PARTY_NOTICES.md for notices and license texts of bundled
+third-party code.
+
+No trademark rights are granted. "Qwen" and "Qwen4" are trademarks of
+their respective owners; the names are used only to describe the origin
+and compatibility of this work.

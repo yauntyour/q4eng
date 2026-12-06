@@ -1,0 +1,23 @@
+# Model weights and experiment artifacts (published on Hugging Face)
+/weights/
+/work/
+/logs/
+
+# Build output
+/build/
+/.vs/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Local clones / scratch
+/TensorN/
+/t.exe
+/t.obj
+
+# Python
+__pycache__/
+*.pyc

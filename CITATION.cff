@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use q4eng, please cite this repository and the upstream Qwen4-35B-A3B model."
+title: "q4eng: Qwen4-35B-A3B inference engine"
+type: software
+license: Apache-2.0
+repository-code: "https://github.com/yauntyour/q4eng"
+authors:
+  - alias: "yauntyour"
+    name: "yauntyour"
+references:
+  - type: model
+    title: "Qwen4-35B-A3B"
+    repository: "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+    authors:
+      - name: "Qwen Team, Alibaba Cloud"
