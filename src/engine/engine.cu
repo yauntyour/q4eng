@@ -4,8 +4,16 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <omp.h>
+
+// Native NVFP4 tensor-core path (mma.sync block-scale) requires sm_120a codegen;
+// set from CMake when CMAKE_CUDA_ARCHITECTURES contains 120a. Without it the
+// engine still loads NVFP4 experts but computes via dequant -> BF16 GEMM.
+#ifndef Q4_ENGINE_NVFP4_MMA
+#define Q4_ENGINE_NVFP4_MMA 0
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
@@ -788,6 +796,278 @@ __global__ void k_dequant_fp8_block(bf16* dst, const uint8_t* w, const float* sc
     }
 }
 
+// ---- NVFP4 helpers (E2M1 values, per-16 UE4M3 block scales) ----
+// Packed layout: 2 consecutive K elements per byte (even k in the low nibble);
+// block scales are row-major [rows][K/16] UE4M3 bytes; one FP32 global scale
+// per tensor is folded into the epilogue (alpha = globalA * globalB).
+__constant__ float c_e2m1[16] = {0.f,  0.5f,  1.f,  1.5f,  2.f,  3.f,  4.f,  6.f,
+                                 -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+
+__device__ __forceinline__ float e4m3f(uint8_t b) {
+    __half_raw h = __nv_cvt_fp8_to_halfraw(b, __NV_E4M3);
+    return __half2float(__half(h));
+}
+
+__global__ void k_amax_f32(float* out, const bf16* x, size_t n) {
+    float m = 0.f;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (size_t)blockDim.x * gridDim.x)
+        m = fmaxf(m, fabsf(bf2f(x[i])));
+    __shared__ float sh[32];
+    m = block_reduce_max(m, sh);
+    if (threadIdx.x == 0) atomicMax(reinterpret_cast<int*>(out), __float_as_int(m));
+}
+
+// a[0] holds the tensor amax on input; writes a[0] = amax/(6*448), a[1] = 1/s0.
+__global__ void k_fp4_inv_scale(float* a) {
+    float s0 = fmaxf(a[0] / (6.f * 448.f), 1e-30f);
+    a[0] = s0;
+    a[1] = 1.f / s0;
+}
+
+// BF16 rows -> NVFP4 packs + UE4M3 block scales; s0inv is 1/global-scale.
+__global__ void k_quant_fp4_rows(uint8_t* q4, uint8_t* qs, const float* s0inv, const bf16* x,
+                                 int K) {
+    const int row = blockIdx.x;
+    const float inv = *s0inv;
+    const int KB = K >> 4;
+    for (int kb = threadIdx.x; kb < KB; kb += blockDim.x) {
+        const bf16* src = x + (size_t)row * K + (kb << 4);
+        float bmax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) bmax = fmaxf(bmax, fabsf(bf2f(src[j])));
+        float sb = fminf(bmax * inv / 6.f, 448.f);
+        uint8_t sb8 = __nv_cvt_float_to_fp8(sb, __NV_SATFINITE, __NV_E4M3);
+        float sbq = e4m3f(sb8);
+        qs[(size_t)row * KB + kb] = sb8;
+        const float sc = sbq > 0.f ? inv / sbq : 0.f;
+        uint8_t* dst = q4 + (size_t)row * (K >> 1) + (kb << 3);
+#pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            uint8_t lo =
+                __nv_cvt_float_to_fp4(bf2f(src[j]) * sc, __NV_E2M1, cudaRoundNearest) & 0xF;
+            uint8_t hi =
+                __nv_cvt_float_to_fp4(bf2f(src[j + 1]) * sc, __NV_E2M1, cudaRoundNearest) & 0xF;
+            dst[j >> 1] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+
+__global__ void k_gather_rows_u8(uint8_t* dst, const uint8_t* src, const int32_t* idx, int T,
+                                 int row_bytes) {
+    if (blockIdx.y >= T) return;
+    const uint8_t* s = src + (size_t)idx[blockIdx.y] * row_bytes;
+    uint8_t* d = dst + (size_t)blockIdx.y * row_bytes;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < row_bytes;
+         i += blockDim.x * gridDim.x)
+        d[i] = s[i];
+}
+
+__global__ void k_dequant_nvfp4(bf16* dst, const uint8_t* w, const uint8_t* s, const float* g,
+                                int N, int K) {
+    const float gs = *g;
+    const size_t total = (size_t)N * K;
+    const int Kh = K >> 1, Kb = K >> 4;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)blockDim.x * gridDim.x) {
+        int n = (int)(i / K), k = (int)(i % K);
+        uint8_t byte = w[(size_t)n * Kh + (k >> 1)];
+        unsigned nib = (k & 1) ? (byte >> 4) : (byte & 15);
+        dst[i] = f2bf(c_e2m1[nib] * e4m3f(s[(size_t)n * Kb + (k >> 4)]) * gs);
+    }
+}
+
+struct Fp4Ptrs {
+    const uint8_t* w[8];
+    const uint8_t* s[8];
+    const float* g[8];
+};
+
+// Decode GEMV: one warp per output row; lane covers 8 k-elements per step,
+// which stays inside a single 16-element scale block.
+__global__ void k_nvfp4_gemv(bf16* y, const bf16* x, const uint8_t* w, const uint8_t* s,
+                             const float* g, int N, int K) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const uint8_t* row = w + (size_t)warp * (K >> 1);
+    const uint8_t* srow = s + (size_t)warp * (K >> 4);
+    float acc = 0.f;
+    for (int k = lane * 8; k < K; k += 256) {
+        uint32_t u;
+        std::memcpy(&u, row + (k >> 1), 4);
+        const bf16* xp = x + k;
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a += c_e2m1[(u >> (4 * i)) & 0xF] * bf2f(xp[i]);
+        acc += a * e4m3f(srow[k >> 4]);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[warp] = f2bf(acc * (*g));
+}
+
+// Grouped decode variants: blockIdx.y selects the top-k expert (pointer arrays).
+__global__ void k_nvfp4_gemv2_grouped(bf16* ya, bf16* yb, const bf16* x, Fp4Ptrs wa, Fp4Ptrs wb,
+                                      int ne, int N, int K) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int j = blockIdx.y;
+    if (j >= ne || warp >= N) return;
+    float acc = 0.f, acc2 = 0.f;
+    const uint8_t* row = wa.w[j] + (size_t)warp * (K >> 1);
+    const uint8_t* srow = wa.s[j] + (size_t)warp * (K >> 4);
+    const uint8_t* row2 = wb.w[j] + (size_t)warp * (K >> 1);
+    const uint8_t* srow2 = wb.s[j] + (size_t)warp * (K >> 4);
+    for (int k = lane * 8; k < K; k += 256) {
+        uint32_t u, u2;
+        std::memcpy(&u, row + (k >> 1), 4);
+        std::memcpy(&u2, row2 + (k >> 1), 4);
+        const bf16* xp = x + k;
+        float a = 0.f, a2 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float xv = bf2f(xp[i]);
+            a += c_e2m1[(u >> (4 * i)) & 0xF] * xv;
+            a2 += c_e2m1[(u2 >> (4 * i)) & 0xF] * xv;
+        }
+        acc += a * e4m3f(srow[k >> 4]);
+        acc2 += a2 * e4m3f(srow2[k >> 4]);
+    }
+    acc = warp_reduce_sum(acc);
+    acc2 = warp_reduce_sum(acc2);
+    if (lane == 0) {
+        ya[(size_t)j * N + warp] = f2bf(acc * (*wa.g[j]));
+        yb[(size_t)j * N + warp] = f2bf(acc2 * (*wb.g[j]));
+    }
+}
+
+__global__ void k_nvfp4_gemv_grouped(bf16* y, const bf16* x, Fp4Ptrs wp, int ne, int N, int K,
+                                     int ldx) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    int j = blockIdx.y;
+    if (j >= ne || warp >= N) return;
+    const bf16* xrow = x + (size_t)j * ldx;
+    const uint8_t* row = wp.w[j] + (size_t)warp * (K >> 1);
+    const uint8_t* srow = wp.s[j] + (size_t)warp * (K >> 4);
+    float acc = 0.f;
+    for (int k = lane * 8; k < K; k += 256) {
+        uint32_t u;
+        std::memcpy(&u, row + (k >> 1), 4);
+        const bf16* xp = xrow + k;
+        float a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a += c_e2m1[(u >> (4 * i)) & 0xF] * bf2f(xp[i]);
+        acc += a * e4m3f(srow[k >> 4]);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[(size_t)j * N + warp] = f2bf(acc * (*wp.g[j]));
+}
+
+#if Q4_ENGINE_NVFP4_MMA
+// Native FP4 expert GEMM (sm_120a): block = 8 warps = 64 output columns, warp
+// owns 8 columns; M runs in 128-row chunks (8 m16 tiles, fully unrolled).
+// A rows must be padded to a 128-row multiple (scratch is maxS rows; maxS%128==0).
+__global__ void k_nvfp4_gemm(bf16* y, const uint8_t* a4, const uint8_t* as, const float* s0a,
+                             const uint8_t* b4, const uint8_t* bs, const float* gb, int T, int N,
+                             int K) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int n0 = blockIdx.x * 64 + warp * 8;
+    const int n = n0 + (lane >> 2);
+    if (n >= N) return;
+    const int KB = K >> 6;
+    const uint8_t* brow = b4 + (size_t)n * (K >> 1);
+    const uint8_t* bsrow = bs + (size_t)n * (K >> 4);
+    const float alpha = (*s0a) * (*gb);
+    const int kb4 = 4 * (lane & 3);
+    const int nchunks = (T + 127) >> 7;
+    for (int ch = 0; ch < nchunks; ++ch) {
+        float acc[8][4] = {};
+        const int mtile0 = ch * 8;
+        for (int ks = 0; ks < KB; ++ks) {
+            uint32_t b[2];
+            b[0] = *reinterpret_cast<const uint32_t*>(brow + ks * 32 + kb4);
+            b[1] = *reinterpret_cast<const uint32_t*>(brow + ks * 32 + kb4 + 16);
+            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(bsrow + ks * 4);
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                const int mt = (mtile0 + mi) * 16;
+                const int sfa_row = mt + 8 * (lane & 1) + (lane >> 2);
+                const uint32_t sfa =
+                    *reinterpret_cast<const uint32_t*>(as + (size_t)sfa_row * (K >> 4) + ks * 4);
+                const uint8_t* arow = a4 + (size_t)(mt + (lane >> 2)) * (K >> 1);
+                uint32_t a[4];
+                a[0] = *reinterpret_cast<const uint32_t*>(arow + ks * 32 + kb4);
+                a[1] = *reinterpret_cast<const uint32_t*>(arow + (size_t)8 * (K >> 1) + ks * 32 +
+                                                          kb4);
+                a[2] = *reinterpret_cast<const uint32_t*>(arow + ks * 32 + kb4 + 16);
+                a[3] = *reinterpret_cast<const uint32_t*>(arow + (size_t)8 * (K >> 1) + ks * 32 +
+                                                          kb4 + 16);
+                float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X."
+                    "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13}, "
+                    "{%14}, {%15,%16}, {%17}, {%18,%19};\n"
+                    : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+                      "f"(acc[mi][0]), "f"(acc[mi][1]), "f"(acc[mi][2]), "f"(acc[mi][3]),
+                      "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0), "r"(sfb),
+                      "h"((uint16_t)0), "h"((uint16_t)0));
+                acc[mi][0] = d0;
+                acc[mi][1] = d1;
+                acc[mi][2] = d2;
+                acc[mi][3] = d3;
+            }
+        }
+        const int col = n0 + 2 * (lane & 3);
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+            const int r0 = (mtile0 + mi) * 16 + (lane >> 2);
+            if (r0 < T) {
+                y[(size_t)r0 * N + col] = f2bf(acc[mi][0] * alpha);
+                y[(size_t)r0 * N + col + 1] = f2bf(acc[mi][1] * alpha);
+            }
+            if (r0 + 8 < T) {
+                y[(size_t)(r0 + 8) * N + col] = f2bf(acc[mi][2] * alpha);
+                y[(size_t)(r0 + 8) * N + col + 1] = f2bf(acc[mi][3] * alpha);
+            }
+        }
+    }
+}
+#endif  // Q4_ENGINE_NVFP4_MMA
+
+// Teacher-forced NLL per row (q4eval): nll[m] = logsumexp(row) - row[target[m]].
+// The log-sum-exp accumulates in double; lds is the logical row stride (= vocab).
+__device__ __forceinline__ double warp_reduce_sum_d(double v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__global__ void k_nll_rows(float* nll, const float* logits, const int32_t* targets, int V,
+                           int lds) {
+    __shared__ float shf[32];
+    __shared__ double shd[32];
+    int m = blockIdx.x;
+    const float* row = logits + (size_t)m * lds;
+    float mx = -INFINITY;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) mx = fmaxf(mx, row[v]);
+    mx = block_reduce_max(mx, shf);
+    double lsum = 0.0;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) lsum += exp((double)row[v] - (double)mx);
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    lsum = warp_reduce_sum_d(lsum);
+    if (lane == 0) shd[wid] = lsum;
+    __syncthreads();
+    int nw = (blockDim.x + 31) >> 5;
+    if (wid == 0) {
+        double s = (threadIdx.x < nw) ? shd[threadIdx.x] : 0.0;
+        s = warp_reduce_sum_d(s);
+        if (threadIdx.x == 0) nll[m] = (float)((double)mx + log(s) - (double)row[targets[m]]);
+    }
+}
+
 // Unpack row-pair int4 expert weights into bf16 [N][K] for tensor-core GEMM.
 __global__ void k_dequant_int4(bf16* dst, const uint8_t* w, const float* scale, int N, int K) {
     size_t total = (size_t)N * K;
@@ -1118,6 +1398,7 @@ struct ExpertCache {
     size_t slot_bytes = 3 * kProjBytes + 4096;
     size_t proj_bytes = kProjBytes;
     size_t scales_off = 3 * kProjBytes;
+    size_t scale_stride = 256;  // bytes per projection scale block
     bool int4 = false;
     int n_slots = 0;
     uint8_t* arena = nullptr;  // n_slots * slot_bytes
@@ -1133,14 +1414,23 @@ struct ExpertCache {
             slot_bytes = 1576960;  // 3*512KB packs + 768B scales, 4096-aligned
             proj_bytes = 524288;
             scales_off = 1572864;
+            scale_stride = 256;
         } else if (mode == 0) {
             slot_bytes = 3149824;  // 3x1MB FP8 + 3x256B scales, 4096-aligned
             proj_bytes = 1048576;
             scales_off = 3145728;
+            scale_stride = 256;
+        } else if (mode == 3) {
+            // NVFP4: 3x512KB packs + 3x64KB ue4m3 scales + 3 f32 globals.
+            slot_bytes = 1773568;
+            proj_bytes = 524288;
+            scales_off = 1572864;
+            scale_stride = 65536;
         } else {
             slot_bytes = 3 * kProjBytes + 4096;
             proj_bytes = kProjBytes;
             scales_off = 3 * kProjBytes;
+            scale_stride = 256;
         }
         int slots = (int)(bytes / slot_bytes);
         if (slots < 8) slots = 8;
@@ -1155,7 +1445,15 @@ struct ExpertCache {
     }
     float* sptr(int slot, int proj) const {
         return reinterpret_cast<float*>(arena + (size_t)slot * slot_bytes + scales_off +
-                                        (size_t)proj * 256);
+                                        (size_t)proj * scale_stride);
+    }
+    // NVFP4 scale bytes (ue4m3) and per-projection f32 global scale.
+    uint8_t* sbptr(int slot, int proj) const {
+        return arena + (size_t)slot * slot_bytes + scales_off + (size_t)proj * scale_stride;
+    }
+    float* gptr(int slot, int proj) const {
+        return reinterpret_cast<float*>(arena + (size_t)slot * slot_bytes + scales_off +
+                                        3 * scale_stride + (size_t)proj * 4);
     }
     int find(int key) {
         auto it = map.find(key);
@@ -1299,6 +1597,18 @@ struct Qwen4Engine::Impl {
     int pos_scalar = 0;
     int rope_next = 0;                  // next mRoPE position for decode
 
+    // ---- teacher-forced scoring (q4eval) ----
+    static constexpr int kEvalSlice = 128;  // lm_head rows per slice (multiple of 4)
+    int32_t* d_targets = nullptr;           // [maxS] next-token ids for the current chunk
+    float* d_nll = nullptr;                 // [maxS] per-position NLL
+    float* d_lm_out = nullptr;              // [kEvalSlice][vocab] f32 lm_head slice (lazy)
+
+    // ---- NVFP4 prefill scratch (activation packs, scales, gathered rows) ----
+    uint8_t *d_x4 = nullptr, *d_xs = nullptr;    // quantized activations [maxS][H/2], [maxS][H/16]
+    uint8_t *d_h4 = nullptr, *d_hs = nullptr;    // quantized swiglu output [maxS][256], [maxS][32]
+    uint8_t *d_mt_x4 = nullptr, *d_mt_xs = nullptr;  // gathered rows for one expert
+    float* d_amax = nullptr;                     // [4] act {s0, 1/s0}, swiglu {s0, 1/s0}
+
     // ---- vision tower ----
     struct VBlockW {
         bf16 *ln1w, *ln1b, *ln2w, *ln2b, *qkvw, *qkvb, *pow_, *pob, *fc1w, *fc1b, *fc2w, *fc2b;
@@ -1333,6 +1643,8 @@ struct Qwen4Engine::Impl {
     ExpertCache exp_cache;
     bool use_int4 = false;
     bool use_fp8 = false;
+    bool use_nvfp4 = false;
+    bool nvfp4_mma = (Q4_ENGINE_NVFP4_MMA != 0);  // native FP4 tensor-core path
     int int4_stride = 0;  // expert blob stride for the active source
     std::shared_ptr<MappedFile> int4_file;
     uint8_t* h_stage = nullptr;  // pinned staging (4 slots)
@@ -1352,10 +1664,28 @@ struct Qwen4Engine::Impl {
         // Prefer the int4 derived cache when available.
         use_int4 = false;
         use_fp8 = false;
+        use_nvfp4 = false;
         int4_stride = 1576960;
         std::filesystem::path fp8_bin = std::filesystem::path(opts.model_dir) / "experts_fp8.bin";
+        std::filesystem::path nv4_bin =
+            std::filesystem::path(opts.model_dir) / "experts_nvfp4.bin";
+        bool want_nv4 = (opts.expert_source == "nvfp4");
+        if (want_nv4 && !std::filesystem::exists(nv4_bin))
+            throw std::runtime_error(
+                "expert_source=\"nvfp4\" requires " + nv4_bin.string() +
+                " (generate it with tools/quantize_experts_nvfp4.py)");
+        if (want_nv4 && (opts.max_prefill % 128) != 0)
+            throw std::runtime_error(
+                "expert_source=\"nvfp4\" requires a prefill chunk that is a multiple of 128");
         bool want_fp8 = (opts.expert_source == "fp8");
-        if (want_fp8 && std::filesystem::exists(fp8_bin)) {
+        if (want_fp8 && !std::filesystem::exists(fp8_bin))
+            throw std::runtime_error("expert_source=\"fp8\" requires " + fp8_bin.string() +
+                                     " (generate it with tools/pack_experts_fp8.py)");
+        if (want_nv4) {
+            int4_stride = 1773568;
+            int4_file = MappedFile::open(nv4_bin);
+            use_nvfp4 = true;
+        } else if (want_fp8) {
             int4_stride = 3149824;
             int4_file = MappedFile::open(fp8_bin);
             use_fp8 = true;
@@ -1380,13 +1710,20 @@ struct Qwen4Engine::Impl {
             }
         }
         exp_cache.init((size_t)std::max(1, opts.expert_cache_gb) * 1024 * 1024 * 1024,
-                       use_fp8 ? 0 : (use_int4 ? 1 : 2));
+                       use_nvfp4 ? 3 : (use_fp8 ? 0 : (use_int4 ? 1 : 2)));
         CU_CHECK(cudaHostAlloc((void**)&h_stage, (ExpertCache::kProjBytes * 3 + 4096) * 4,
                                cudaHostAllocDefault));
         CU_CHECK(cudaFuncSetAttribute(k_gdn_recurrent, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       68000));
         time_it = std::getenv("Q4_TIME") != nullptr;
         no_gemv = std::getenv("Q4_NO_GEMV") != nullptr;
+        if (std::getenv("Q4_NVFP4_NOMMA")) nvfp4_mma = false;
+        if (use_nvfp4 && !nvfp4_mma && opts.verbose)
+            std::fprintf(stderr,
+                         "[engine] nvfp4: built without sm_120a FP4 MMA (or Q4_NVFP4_NOMMA); "
+                         "using dequant -> BF16 GEMM\n");
+        if (use_nvfp4 && nvfp4_mma && opts.verbose)
+            std::fprintf(stderr, "[engine] nvfp4 experts: native FP4 tensor-core prefill\n");
         if (time_it) {
             cudaEventCreate(&ev_a);
             cudaEventCreate(&ev_b);
@@ -1399,7 +1736,8 @@ struct Qwen4Engine::Impl {
             std::fprintf(stderr,
                          "[engine] VRAM: %.2f/%.2f GiB free | expert cache %d slots x %.2f MB (%s)\n",
                          freemem / 1073741824.0, totalmem / 1073741824.0, exp_cache.n_slots,
-                         exp_cache.slot_bytes / 1e6, use_int4 ? "int4" : "fp8");
+                         exp_cache.slot_bytes / 1e6,
+                         use_nvfp4 ? "nvfp4" : (use_int4 ? "int4" : "fp8"));
         }
     }
 
@@ -1615,6 +1953,17 @@ struct Qwen4Engine::Impl {
         d_scores = nullptr;
         d_p = nullptr;
         alloc(&d_logits, cfg.vocab, 4);
+        alloc(&d_targets, maxS, 4);
+        alloc(&d_nll, maxS, 4);
+        if (opts.expert_source == "nvfp4") {
+            alloc(&d_x4, (size_t)maxS * (H / 2), 1);
+            alloc(&d_xs, (size_t)maxS * (H / 16), 1);
+            alloc(&d_h4, (size_t)maxS * 256, 1);
+            alloc(&d_hs, (size_t)maxS * 32, 1);
+            alloc(&d_mt_x4, (size_t)maxS * (H / 2), 1);
+            alloc(&d_mt_xs, (size_t)maxS * (H / 16), 1);
+            alloc(&d_amax, 4, 4);
+        }
         int n_full = 0;
         for (int i = 0; i < cfg.layers; ++i) n_full += cfg.full[i] ? 1 : 0;
         kv_.resize(n_full);
@@ -1712,6 +2061,9 @@ struct Qwen4Engine::Impl {
     }
 
     void prefill_prompt(const std::vector<int32_t>& ids, bool reset);
+    void score_final_rows(int S, const int32_t* host_targets, float* host_nll);
+    std::vector<float> score_prompt(const std::vector<int32_t>& ids,
+                                    const std::vector<int32_t>& next_ids, bool reset);
 
     // ---- helpers ----
     void hyper_prepare(const HyperW& w, int S) {
@@ -2066,7 +2418,7 @@ struct Qwen4Engine::Impl {
             auto c0 = std::chrono::steady_clock::now();
             const size_t stride = ExpertCache::kProjBytes * 3 + 4096;
             std::atomic<int> failed{0};
-            if (use_int4 || use_fp8) {
+            if (use_int4 || use_fp8 || use_nvfp4) {
 #pragma omp parallel for num_threads(4) schedule(dynamic, 1)
                 for (int i = 0; i < (int)fills.size(); ++i) {
                     if (failed.load(std::memory_order_relaxed)) continue;
@@ -2127,7 +2479,35 @@ struct Qwen4Engine::Impl {
         // Expert FFNs.
         if (S == 1) {
             int ne = (int)sels.size();
-            if (use_int4) {
+            if (use_nvfp4) {
+                Fp4Ptrs ga{}, gb{}, gd{};
+                for (int j = 0; j < ne; ++j) {
+                    int slot = slot_of[sels[j].e];
+                    ga.w[j] = exp_cache.wptr(slot, 0);
+                    ga.s[j] = exp_cache.sbptr(slot, 0);
+                    ga.g[j] = exp_cache.gptr(slot, 0);
+                    gb.w[j] = exp_cache.wptr(slot, 1);
+                    gb.s[j] = exp_cache.sbptr(slot, 1);
+                    gb.g[j] = exp_cache.gptr(slot, 1);
+                    gd.w[j] = exp_cache.wptr(slot, 2);
+                    gd.s[j] = exp_cache.sbptr(slot, 2);
+                    gd.g[j] = exp_cache.gptr(slot, 2);
+                }
+                dim3 g2((512 * 32 + 255) / 256, ne);
+                k_nvfp4_gemv2_grouped<<<g2, 256, 0, stream>>>(d_mt_a, d_mt_b, d_mixed, ga, gb, ne,
+                                                              512, 2048);
+                k_swiglu<<<(ne * 512 + 255) / 256, 256, 0, stream>>>(d_mt_a, d_mt_a, d_mt_b,
+                                                                     ne * 512);
+                dim3 g3((2048 * 32 + 255) / 256, ne);
+                k_nvfp4_gemv_grouped<<<g3, 256, 0, stream>>>(d_mt_y, d_mt_a, gd, ne, 2048, 512,
+                                                             512);
+                float hw[8];
+                for (int j = 0; j < ne; ++j) hw[j] = sels[j].w;
+                CU_CHECK(cudaMemcpyAsync(d_grp_w, hw, (size_t)ne * 4, cudaMemcpyHostToDevice,
+                                         stream));
+                k_add_scaled_grouped<<<(H + 255) / 256, 256, 0, stream>>>(d_moe, d_mt_y, d_grp_w,
+                                                                          ne, H);
+            } else if (use_int4) {
                 // One launch per projection for all top-k experts (instead of 4 launches each).
                 Int4Ptrs ga{}, gb{}, gd{};
                 for (int j = 0; j < ne; ++j) {
@@ -2192,13 +2572,146 @@ struct Qwen4Engine::Impl {
                                      cudaMemcpyHostToDevice, stream));
             CU_CHECK(cudaMemcpyAsync(d_grp_w, h_w.data(), (size_t)256 * maxS * 4,
                                      cudaMemcpyHostToDevice, stream));
+            if (use_nvfp4 && nvfp4_mma) {
+                // Quantize this layer's expert inputs once (per-tensor global scale).
+                CU_CHECK(cudaMemsetAsync(d_amax, 0, 4, stream));
+                k_amax_f32<<<64, 256, 0, stream>>>(d_amax, d_mixed, (size_t)S * H);
+                k_fp4_inv_scale<<<1, 1, 0, stream>>>(d_amax);
+                k_quant_fp4_rows<<<S, 256, 0, stream>>>(d_x4, d_xs, d_amax + 1, d_mixed, H);
+            }
             for (int e = 0; e < 256; ++e) {
                 int ne = (int)tok_of[e].size();
                 if (!ne) continue;
                 int slot = slot_of[e];
                 const int32_t* idxe = d_grp_idx + (size_t)e * maxS;
                 const float* we = d_grp_w + (size_t)e * maxS;
-                if (use_int4 || use_fp8) {
+                if (use_nvfp4) {
+                    bool did_mma = false;
+                    static bool nv4dbg = std::getenv("Q4_NV4_DEBUG") != nullptr;
+                    static int nv4dbg_n = 0;
+#if Q4_ENGINE_NVFP4_MMA
+                    if (nvfp4_mma) {
+                        if (nv4dbg) {
+                            std::fprintf(stderr, "[nv4] enter e=%d ne=%d\n", e, ne);
+                            std::fflush(stderr);
+                        }
+                        dim3 gt((H / 2 + 255) / 256, ne);
+                        k_gather_rows_u8<<<gt, 256, 0, stream>>>(d_mt_x4, d_x4, idxe, ne, H / 2);
+                        dim3 gs((H / 16 + 255) / 256, ne);
+                        k_gather_rows_u8<<<gs, 256, 0, stream>>>(d_mt_xs, d_xs, idxe, ne, H / 16);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            std::fprintf(stderr, "[nv4] gather ok\n");
+                            std::fflush(stderr);
+                        }
+                        dim3 g16(512 / 64);
+                        k_nvfp4_gemm<<<g16, 256, 0, stream>>>(
+                            d_mt_a, d_mt_x4, d_mt_xs, d_amax, exp_cache.wptr(slot, 0),
+                            exp_cache.sbptr(slot, 0), exp_cache.gptr(slot, 0), ne, 512, H);
+                        k_nvfp4_gemm<<<g16, 256, 0, stream>>>(
+                            d_mt_b, d_mt_x4, d_mt_xs, d_amax, exp_cache.wptr(slot, 1),
+                            exp_cache.sbptr(slot, 1), exp_cache.gptr(slot, 1), ne, 512, H);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            uint16_t ga[2] = {}, gu[2] = {};
+                            float amx[2] = {0, 0};
+                            CU_CHECK(cudaMemcpy(amx, d_amax, 8, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(ga, d_mt_a, 4, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(gu, d_mt_b, 4, cudaMemcpyDeviceToHost));
+                            auto b2f = [](uint16_t v) {
+                                uint32_t u = (uint32_t)v << 16;
+                                float f;
+                                std::memcpy(&f, &u, 4);
+                                return f;
+                            };
+                            std::fprintf(stderr,
+                                         "[nv4] gemm gu ok e=%d gate=%g up=%g (s0x=%g inv=%g)\n",
+                                         e, b2f(ga[0]), b2f(gu[0]), amx[0], amx[1]);
+                            std::fflush(stderr);
+                        }
+                        k_swiglu<<<(ne * 512 + 255) / 256, 256, 0, stream>>>(
+                            d_mt_a, d_mt_a, d_mt_b, ne * 512);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            std::fprintf(stderr, "[nv4] swiglu ok e=%d\n", e);
+                            std::fflush(stderr);
+                        }
+                        CU_CHECK(cudaMemsetAsync(d_amax + 2, 0, 4, stream));
+                        k_amax_f32<<<8, 256, 0, stream>>>(d_amax + 2, d_mt_a, (size_t)ne * 512);
+                        k_fp4_inv_scale<<<1, 1, 0, stream>>>(d_amax + 2);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            std::fprintf(stderr, "[nv4] amax ok e=%d\n", e);
+                            std::fflush(stderr);
+                        }
+                        k_quant_fp4_rows<<<ne, 256, 0, stream>>>(d_h4, d_hs, d_amax + 3, d_mt_a,
+                                                                 512);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            std::fprintf(stderr, "[nv4] quant h ok e=%d\n", e);
+                            std::fflush(stderr);
+                        }
+                        dim3 gd(2048 / 64);
+                        k_nvfp4_gemm<<<gd, 256, 0, stream>>>(
+                            d_mt_y, d_h4, d_hs, d_amax + 2, exp_cache.wptr(slot, 2),
+                            exp_cache.sbptr(slot, 2), exp_cache.gptr(slot, 2), ne, H, 512);
+                        if (nv4dbg) {
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            std::fprintf(stderr, "[nv4] down ok e=%d\n", e);
+                            std::fflush(stderr);
+                        }
+                        CU_CHECK(cudaGetLastError());
+                        if (nv4dbg && nv4dbg_n < 4) {
+                            ++nv4dbg_n;
+                            CU_CHECK(cudaStreamSynchronize(stream));
+                            float hdr[2] = {0, 0}, g0 = 0, g2 = 0;
+                            uint8_t x4b[4] = {}, xsb[4] = {};
+                            uint16_t a0[2] = {}, y0[2] = {};
+                            CU_CHECK(cudaMemcpy(hdr, d_amax, 8, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(&g0, exp_cache.gptr(slot, 0), 4,
+                                                cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(&g2, exp_cache.gptr(slot, 2), 4,
+                                                cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(x4b, d_mt_x4, 4, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(xsb, d_mt_xs, 4, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(a0, d_mt_a, 4, cudaMemcpyDeviceToHost));
+                            CU_CHECK(cudaMemcpy(y0, d_mt_y, 4, cudaMemcpyDeviceToHost));
+                            auto b2f = [](uint16_t v) {
+                                uint32_t u = (uint32_t)v << 16;
+                                float f;
+                                std::memcpy(&f, &u, 4);
+                                return f;
+                            };
+                            std::fprintf(stderr,
+                                         "[nv4dbg] li=%d e=%d ne=%d S=%d s0h=%g inv=%g g0=%g "
+                                         "g2=%g x4=%02x%02x xs=%02x%02x gate=%.4f y=%.4f\n",
+                                         li, e, ne, S, hdr[0], hdr[1], g0, g2, x4b[0], x4b[1],
+                                         xsb[0], xsb[1], b2f(a0[0]), b2f(y0[0]));
+                        }
+                        did_mma = true;
+                    }
+#endif
+                    if (!did_mma) {
+                        // Same NVFP4 weights, dequantized: reference / fallback path.
+                        dim3 gt((H + 255) / 256, ne);
+                        k_gather_rows<<<gt, 256, 0, stream>>>(d_mt_x, d_mixed, idxe, ne, H);
+                        const int DQT = 512 * 2048, DQD = 2048 * 512;
+                        k_dequant_nvfp4<<<(DQT + 255) / 256, 256, 0, stream>>>(
+                            d_dqA, exp_cache.wptr(slot, 0), exp_cache.sbptr(slot, 0),
+                            exp_cache.gptr(slot, 0), 512, 2048);
+                        k_dequant_nvfp4<<<(DQT + 255) / 256, 256, 0, stream>>>(
+                            d_dqB, exp_cache.wptr(slot, 1), exp_cache.sbptr(slot, 1),
+                            exp_cache.gptr(slot, 1), 512, 2048);
+                        mm(ne, 512, H, d_mt_x, H, d_dqA, H, d_mt_a, 512, false);
+                        mm(ne, 512, H, d_mt_x, H, d_dqB, H, d_mt_b, 512, false);
+                        k_swiglu<<<(ne * 512 + 255) / 256, 256, 0, stream>>>(
+                            d_mt_a, d_mt_a, d_mt_b, ne * 512);
+                        k_dequant_nvfp4<<<(DQD + 255) / 256, 256, 0, stream>>>(
+                            d_dqA, exp_cache.wptr(slot, 2), exp_cache.sbptr(slot, 2),
+                            exp_cache.gptr(slot, 2), 2048, 512);
+                        mm(ne, H, 512, d_mt_a, 512, d_dqA, 512, d_mt_y, H, false);
+                    }
+                } else if (use_int4 || use_fp8) {
                     // Prefill: dequantize this expert once (INT4 or FP8), then tensor-core GEMMs.
                     dim3 gt((H + 255) / 256, ne);
                     k_gather_rows<<<gt, 256, 0, stream>>>(d_mt_x, d_mixed, idxe, ne, H);
@@ -2245,6 +2758,8 @@ struct Qwen4Engine::Impl {
             }
         }
         if (!dump_dir.empty() && li == 0) write_f32("L0_moe_full", d_moe, (size_t)S * H);
+        if (use_nvfp4 && std::getenv("Q4_NV4_DEBUG") && S > 1)
+            std::fprintf(stderr, "[nv4] moe_layer done li=%d S=%d\n", li, S);
     }
 
     void ple_layer(int li, int S, const std::vector<int32_t>& ids, int pos0) {
@@ -2647,6 +3162,58 @@ void Qwen4Engine::Impl::prefill_prompt(const std::vector<int32_t>& ids, bool res
     rope_next = mm ? final_cur : pos;
 }
 
+    // Score the current chunk's final hidden rows: lm_head on kEvalSlice-row slices,
+    // then k_nll_rows against the caller-provided next-token ids. Host NLL out.
+    void Qwen4Engine::Impl::score_final_rows(int S, const int32_t* host_targets,
+                                             float* host_nll) {
+        const int V = cfg.vocab, H = cfg.hidden;
+        if (!d_lm_out)
+            CU_CHECK(cudaMalloc((void**)&d_lm_out, (size_t)kEvalSlice * V * 4));
+        CU_CHECK(cudaMemcpyAsync(d_targets, host_targets, (size_t)S * 4, cudaMemcpyHostToDevice,
+                                 stream));
+        for (int row0 = 0; row0 < S; row0 += kEvalSlice) {
+            int rows = std::min(kEvalSlice, S - row0);
+            int rows4 = (rows + 3) & ~3;
+            rows4 = std::min(rows4, maxS - row0);  // keep d_final reads in bounds
+            mm_w(rows4, V, H, d_final + (size_t)row0 * H, H, lm_head, d_lm_out, V, true);
+            k_nll_rows<<<rows, 256, 0, stream>>>(d_nll + row0, d_lm_out, d_targets + row0, V, V);
+        }
+        CU_CHECK(cudaMemcpyAsync(host_nll, d_nll, (size_t)S * 4, cudaMemcpyDeviceToHost, stream));
+        CU_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // Teacher-forced scoring of a text chunk; returns per-position NLL.
+    std::vector<float> Qwen4Engine::Impl::score_prompt(const std::vector<int32_t>& ids,
+                                                       const std::vector<int32_t>& next_ids,
+                                                       bool reset) {
+        if (ids.size() != next_ids.size())
+            throw std::runtime_error("score: ids/next_ids size mismatch");
+        if (maxS % 4) throw std::runtime_error("score requires max_prefill % 4 == 0");
+        for (int32_t id : ids)
+            if (id == kImageToken) throw std::runtime_error("score supports text tokens only");
+        if (reset) {
+            reset_state();
+            img_feat_off = 0;
+        }
+        std::vector<float> out(ids.size(), 0.f);
+        size_t off = 0;
+        while (off < ids.size()) {
+            int n = (int)std::min<size_t>(maxS, ids.size() - off);
+            if (pos + n > opts.max_ctx)
+                throw ContextLengthError("score exceeds context window (" +
+                                         std::to_string(pos + n) + " > " +
+                                         std::to_string(opts.max_ctx) + " tokens)");
+            std::vector<int32_t> chunk(ids.begin() + off, ids.begin() + off + n);
+            forward(chunk, n, pos, true, nullptr);
+            std::vector<int32_t> tgt(next_ids.begin() + off, next_ids.begin() + off + n);
+            score_final_rows(n, tgt.data(), out.data() + off);
+            pos += n;
+            off += n;
+        }
+        rope_next = pos;
+        return out;
+    }
+
 void Qwen4Engine::prefill(const std::vector<int32_t>& ids) {
     if (ids.empty()) throw std::runtime_error("empty prompt");
     impl_->prefill_prompt(ids, true);
@@ -2655,6 +3222,18 @@ void Qwen4Engine::prefill(const std::vector<int32_t>& ids) {
 void Qwen4Engine::prefill_continue(const std::vector<int32_t>& ids) {
     if (ids.empty()) return;
     impl_->prefill_prompt(ids, false);
+}
+
+std::vector<float> Qwen4Engine::score_chunk(const std::vector<int32_t>& ids,
+                                            const std::vector<int32_t>& next_ids) {
+    if (ids.empty()) throw std::runtime_error("score_chunk: empty input");
+    return impl_->score_prompt(ids, next_ids, true);
+}
+
+std::vector<float> Qwen4Engine::score_continue(const std::vector<int32_t>& ids,
+                                               const std::vector<int32_t>& next_ids) {
+    if (ids.empty()) throw std::runtime_error("score_continue: empty input");
+    return impl_->score_prompt(ids, next_ids, false);
 }
 
 std::shared_ptr<Qwen4Engine::ContextSnapshot> Qwen4Engine::save_snapshot() {

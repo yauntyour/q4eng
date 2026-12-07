@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
     std::string model, text, ids_str, dump_path, tok_path, dump_layers, image_path, dump_vision;
     int max_new = 32, ctx = 131072, cache_gb = 6, chunk = 512;
     bool greedy = true, selftest = false, bench = false, chat = false, use_fp8 = false;
+    bool use_nvfp4 = false;
     bool prefix_test = false;
     float temp = 1.0f, top_p = 0.95f;
     int top_k = 20;
@@ -46,6 +47,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk") chunk = std::stoi(next());
         else if (a == "--expert-cache-gb") cache_gb = std::stoi(next());
         else if (a == "--expert-fp8") use_fp8 = true;
+        else if (a == "--expert-nvfp4") use_nvfp4 = true;
         else if (a == "--greedy") greedy = true;
         else if (a == "--sample") greedy = false;
         else if (a == "--temp") temp = std::stof(next());
@@ -108,7 +110,8 @@ int main(int argc, char** argv) {
         opts.max_ctx = ctx;
         opts.max_prefill = chunk;
         opts.expert_cache_gb = cache_gb;
-        opts.use_int4 = !use_fp8;
+        opts.use_int4 = !use_fp8 && !use_nvfp4;
+        opts.expert_source = use_nvfp4 ? "nvfp4" : (use_fp8 ? "fp8" : "auto");
         opts.verbose = true;
         auto t0 = std::chrono::steady_clock::now();
         Qwen4Engine engine(opts);

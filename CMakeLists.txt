@@ -37,7 +37,10 @@ if(CUDAToolkit_FOUND AND MSVC)
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-  set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA GPU architectures to build for")
+  set(CMAKE_CUDA_ARCHITECTURES 120a CACHE STRING "CUDA GPU architectures to build for")
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "120a")
+    add_compile_definitions(Q4_ENGINE_NVFP4_MMA=1)
+  endif()
   set(Q4_ENGINE_SRC src/engine/engine.cu)
 
   add_executable(q4chat src/cli/q4chat.cpp ${Q4_ENGINE_SRC})
@@ -45,6 +48,14 @@ if(CUDAToolkit_FOUND AND MSVC)
   target_compile_options(q4chat PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/openmp>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp>)
+
+  # Teacher-forced BPB / perplexity evaluation (engine-native, int4 vs fp8 experts).
+  add_executable(q4eval src/tools/q4eval.cpp ${Q4_ENGINE_SRC})
+  target_link_libraries(q4eval PRIVATE q4core CUDA::cublas CUDA::cudart)
+  target_compile_options(q4eval PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/openmp>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 
   # OpenAI-compatible server (servic.cpp + standalone Asio)
   set(SERVIC_DIR "D:/Developments/CXX/servic.cpp" CACHE PATH "servic.cpp checkout")

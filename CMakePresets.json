@@ -11,7 +11,7 @@
       },
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "120",
+        "CMAKE_CUDA_ARCHITECTURES": "120a",
         "CMAKE_CUDA_COMPILER": "D:/x64/CUDA Kit/CUDA134/bin/nvcc.exe",
         "CUDAToolkit_ROOT": "D:/x64/CUDA Kit/CUDA134"
       },

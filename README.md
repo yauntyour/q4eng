@@ -17,6 +17,12 @@ tool calls, reasoning split, streaming and KV-prefix reuse.
   - MoE experts INT4, streamed from disk through a VRAM LRU (default 8 GB);
   - PLE n-gram table kept as FP8 rows (128 B/token row), paged on demand;
   - BF16 embeddings / norms / conv / vision tower, 3.3 GB core resident.
+- **Optional NVFP4 experts** (`experts_nvfp4.bin`, `--expert-nvfp4` /
+  `expert_source: "nvfp4"`): E2M1 + per-16 UE4M3 block scales + FP32 global,
+  native FP4 tensor-core prefill (`mma.sync` block-scale, sm_120a) with FP4
+  activations, W4A16 decode GEMV, and a dequant→BF16 fallback
+  (`Q4_NVFP4_NOMMA=1` or non-120a builds). Weights via
+  `tools/quantize_experts_nvfp4.py` from the upstream FP8 checkpoint.
 - **Hybrid architecture**: 40 layers = 10 × (3 × Gated DeltaNet + 1 × full
   attention), MoE 256 routed + 1 shared expert (top-8), hyper-connections,
   PLE n-gram injection at layer 1, 27-layer vision tower.
@@ -45,7 +51,9 @@ Design notes, numerical comparisons and the optimization log live in
 ## Requirements
 
 - Windows 10/11 x64 (MSVC build; the server uses Winsock via standalone Asio)
-- Visual Studio 2026 (v145 toolset) + CUDA 13.x with an `sm_120`-capable nvcc
+- Visual Studio 2026 (v145 toolset) + CUDA 13.x with an `sm_120a`-capable nvcc
+  (native NVFP4 tensor cores need `compute_120a`; the default build targets it,
+  and other architectures still build with the NVFP4 dequant fallback)
 - CMake ≥ 3.20
 - GPU with ≥ 16 GB VRAM recommended; 32 GB system RAM
 
@@ -132,8 +140,17 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 q4chat --model weights --chat          # interactive chat
 q4chat --model weights --text "..."    # single completion
 q4chat --model weights --prefix-test   # snapshot restore + 1 decode must be bit-identical
+q4chat --model weights --text "..." --expert-nvfp4   # NVFP4 experts (needs experts_nvfp4.bin)
 q4chat --model weights --tokenizer FILE
 q4info --model weights                 # introspect Q4E metadata
+
+# Build experts_nvfp4.bin from the upstream FP8 checkpoint (once; ~18 GB output)
+python tools/quantize_experts_nvfp4.py --model /path/to/Qwen4-35B-A3B-FP8 \
+  --out weights/experts_nvfp4.bin
+
+# BPB comparison int4 vs nvfp4 (teacher-forced, same harness)
+q4eval --model weights --corpus eval.txt --expert-source int4 --json-out int4.json
+q4eval --model weights --corpus eval.txt --expert-source nvfp4 --json-out nvfp4.json
 ```
 
 ## Repository layout

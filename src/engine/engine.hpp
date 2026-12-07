@@ -44,6 +44,15 @@ public:
     void prefill_continue(const std::vector<int32_t>& ids);
     // Process one token at the current position; stores logits for it.
     void decode_step(int32_t token);
+
+    // Teacher-forced scoring for evaluation (q4eval): process ids — score_chunk resets
+    // the context first, score_continue appends — and return per-position NLL
+    // = -ln p(next_ids[j] | prefix through ids[j]). Both vectors must have the same
+    // length; text tokens only. Uses the prefill (W8A8) numerics, not decode GEMV.
+    std::vector<float> score_chunk(const std::vector<int32_t>& ids,
+                                   const std::vector<int32_t>& next_ids);
+    std::vector<float> score_continue(const std::vector<int32_t>& ids,
+                                      const std::vector<int32_t>& next_ids);
     // Number of tokens processed so far.
     int position() const;
 

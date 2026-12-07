@@ -653,3 +653,73 @@ token，这些 token 以 `delta.reasoning_content` 实时流式返回；UI 的"�
 - 前缀快照恢复失败会清空缓存并回退到全量 prefill；快照保存失败只跳过缓存，不影响本次请求。
 - tokenizer decode 返回 error 时抛出并结束该请求，避免空输出空转。
 - 退出时通过 `stopping` 标志唤醒并 join worker，且保证引擎对象存活到 worker 退出之后。
+
+### 11.8 BPB 评测基线（q4eval，2026-12-07）
+
+- 新增 `q4eval`（`src/tools/q4eval.cpp`）与引擎 API `score_chunk` / `score_continue`：
+  teacher-forced 逐位置 NLL（统一走 prefill W8A8 数值路径），lm_head 按 128 行分片 GEMM +
+  `k_nll_rows`（max + 双精度 log-sum-exp）；BPB 分母取 byte-level 分词器逐 token 字节 LUT
+  （`decode_one(id).size()`），语料先做 `decode(encode)==bytes` 回环断言。
+- 协议：非重叠窗口 `--window`（窗口内按 `--prefill-chunk` 续跑、窗口间复位），所有“有下一
+  token”的位置计分；`--expert-source int4|fp8` 切专家源；`--json-out` 输出两臂可 diff 的
+  JSON。两臂共享 INT8 core，结果为 engine BPB（非上游 checkpoint BPB）。
+- 确定性：同语料两次运行 NLL 汇总逐位一致；`q4chat --prefix-test` 回归通过。
+- 块边界交叠校验（W8A8 分片 vs decode GEMV 最后一行的 logits）：典型差 1e-3–3e-2 nats，
+  个别行 ~0.17——INT8 激活量化的固有差异，与专家源无关，两臂完全相同并抵消。
+- 首批数字（RTX 5060 Ti 16 GB、8 GB 专家缓存、window 8192 / chunk 2048、仓库 README +
+  本设计文档，临时语料仅作行为基线）：INT4 专家合计 BPB **0.764**（14,103 token，
+  ppl 4.42）；README 0.658 / engine-plan 0.784。FP8 参考臂待 `experts_fp8.bin` 生成
+  （`tools/pack_experts_fp8.py`，上游 Qwen4-35B-A3B-FP8，约 32 GB）后补齐。
+- 加固：`expert_source="fp8"` 但 blob 缺失时构造即抛错（不再静默回退 INT4）；
+  `q4chat --expert-fp8` 现在真正设置 `expert_source`。
+
+### 11.9 原生 NVFP4 专家路径（2026-12-07）
+
+目标：跳过 FP8 参考臂，直接让引擎在 Blackwell 上用硬件 FP4 张量核心算专家
+（`expert_source="nvfp4"` / `q4chat --expert-nvfp4`）。
+
+可行性结论（本机 CUDA 13.4 + RTX 5060 Ti, sm_120）：
+- cuBLASLt 的 NVFP4 块缩放 GEMM 在 sm_120 返回 `CUBLAS_STATUS_NOT_SUPPORTED`
+  （与早前 cuBLAS FP8 的行为一致，`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`
+  枚举存在但设备不支持）。
+- 裸 `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64
+  .row.col.f32.e2m1.e2m1.f32.ue4m3` 在 **sm_120a** 上可用（需
+  `--generate-code=arch=compute_120a`，CMake 默认已改为 120a；普通 120 构建
+  自动落到反量化兜底路径）。指令要求：A/B 每字节 2 个连续 K 元素（偶数 k 在低
+  半字节），K=64 内每行 4 个 UE4M3 缩放（每 16 元素一个），缩放经 32 位寄存器
+  按字打包；单 warp 微测试与双精度参考 rel=0 完全一致。
+
+格式（与 CUTLASS `SM120_16x8x64_TN_VS` trait 布局一致）：
+- 每专家 stride 1,773,568 B（4096 对齐）：[gate/up/down NVFP4 pack 各 512KB]
+  [每投影 [N][K/16] 的 UE4M3 缩放各 64KB][3 个 FP32 全局缩放]。
+- 两级缩放：`s0 = amax/(6*448)`，块缩放 `amax_block/(6*s0)` 截断到 [0,448]，
+  `q = w/(s0*块缩放)` 舍入到 E2M1。生成：`tools/quantize_experts_nvfp4.py`
+  （上游 FP8 分片按 128×128 反量化后再量化，18.2 GB）。
+
+内核与集成：
+- 预填（M>1，W4A4）：`k_nvfp4_gemm`，block=8 warp=64 列、warp 8 列，M 按 128
+  行分块；激活每层量化一次（`k_amax_f32` + `k_fp4_inv_scale` + `k_quant_fp4_rows`），
+  按专家 gather（`k_gather_rows_u8`）后 gate/up MMA → swiglu → 再量化 → down MMA。
+- 解码（M=1，W4A16）：`k_nvfp4_gemv2_grouped` / `k_nvfp4_gemv_grouped`
+  （每 warp 一行，lane 8 元素对应一个 16 元素缩放块）。
+- `ExpertCache` 新增 mode 3；加载器 `expert_source="nvfp4"` 缺文件即抛错；
+  预填块大小需 128 的倍数。
+- 兜底：`Q4_NVFP4_NOMMA=1` 或非 120a 构建走 `k_dequant_nvfp4` → BF16 GEMM
+  （同权重、参考数值）；`Q4_NV4_DEBUG=1` 打印每阶段诊断。
+
+验证（合成随机专家权重，18.2 GB，见 `work/gen_synth_nvfp4.py`）：
+- 单 warp 指令测试 rel=0；GEMM 原型四组形状（含 M 尾部）rel≈2.6e-3（bf16 输出舍入）。
+- 引擎级：同语料两次运行 NLL 逐位一致；MMA 与 dequant 臂 BPB 差 −0.08
+  （同为随机权重，差异来自激活 FP4 量化），PPL 量级一致。
+- 随机权重下 `--prefix-test` 两臂均不收敛（路由近均匀、对微扰敏感），
+  真实训练权重预期恢复到 int4 的通过状态，待真实转换后确认。
+- 观察：合成权重路由均匀 → 每 chunk 触及全部专家、命中率≈0，预填耗时被
+  专家流式 IO 主导（MMA 与反量化臂 ~10s/512tok 持平）；FP4 计算收益需在真实
+  偏斜路由/命中率下才显现。解码 GEMV 约 9.6 tok/s（int4 14.5，+12% 字节且
+  kernel 未优化），后续可做双行/双投影融合与 scale 提升。
+- 教训：激活的全局 s0 与 swiglu 的 s0 必须分缓冲（共用会导致逐专家几何衰减，
+  已修）。
+
+待办：下载上游 `Qwen/Qwen4-35B-A3B-FP8`（约 34 GB）→ 生成真实
+`weights/experts_nvfp4.bin` → `q4eval --expert-source nvfp4` 对照 int4 的
+BPB 与预填吞吐。
