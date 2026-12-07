@@ -720,6 +720,22 @@ token，这些 token 以 `delta.reasoning_content` 实时流式返回；UI 的"�
 - 教训：激活的全局 s0 与 swiglu 的 s0 必须分缓冲（共用会导致逐专家几何衰减，
   已修）。
 
+预填吞吐优化（全层批处理，同日）：
+- 原先按专家串行 launch（gate 每个专家只铺 8 个 block，层内约千次 launch）。
+  改为全层批处理：`k_nvfp4_moe_gu` 一次 launch 覆盖所有活跃专家的 gate+up
+  （grid 16×256，blockIdx.y=专家、指针数组取权重），`k_nvfp4_moe_down`
+  一次、`k_nvfp4_moe_combine` 一次（按 top-k rank 固定顺序合并，无原子、
+  确定性）；激活量化每层一次。层内 launch ~1000 → 7。
+- 微基准（E=128 活跃专家、权重常驻 VRAM、含 launch 开销）：T=16 每层
+  1.7 ms（19.9 TFLOPS 有效），T=64 每层 2.6 ms（52.5 TFLOPS 有效）；
+  对照 dequant+BF16 每专家路径 9.0–9.8 ms/层 → 分别 5.7× / 3.7×。
+  T=64 的有效吞吐已高于 cuBLAS BF16 的 44.7 TFLOPS。
+- 端到端在合成权重（命中率≈0、专家流式 IO 主导）下看不出差异
+  （512-token 评测 ~10–12 s 均为 IO 时间）；真实偏斜路由、缓存命中率高时
+  该计算收益才会体现。
+- 修正：down 内核按 128 行分块读取，专家本地尾部会多读最多 127 行
+  （写入有行号保护）→ 批处理缓冲统一加 128 行 padding。确定性与回归通过。
+
 待办：下载上游 `Qwen/Qwen4-35B-A3B-FP8`（约 34 GB）→ 生成真实
 `weights/experts_nvfp4.bin` → `q4eval --expert-source nvfp4` 对照 int4 的
 BPB 与预填吞吐。
