@@ -1002,13 +1002,12 @@ __global__ void k_nvfp4_moe_gu(bf16* og, bf16* ou, const uint8_t* x4, const uint
                 const uint32_t sfa = *reinterpret_cast<const uint32_t*>(
                     xs + (size_t)sidx[sfa_row] * (K >> 4) + ks * 4);
                 const uint8_t* arow = x4 + (size_t)sidx[mt + (lane >> 2)] * (K >> 1);
+                const uint8_t* arow8 = x4 + (size_t)sidx[mt + (lane >> 2) + 8] * (K >> 1);
                 uint32_t a[4];
                 a[0] = *reinterpret_cast<const uint32_t*>(arow + ks * 32 + kb4);
-                a[1] = *reinterpret_cast<const uint32_t*>(arow + (size_t)8 * (K >> 1) + ks * 32 +
-                                                          kb4);
+                a[1] = *reinterpret_cast<const uint32_t*>(arow8 + ks * 32 + kb4);
                 a[2] = *reinterpret_cast<const uint32_t*>(arow + ks * 32 + kb4 + 16);
-                a[3] = *reinterpret_cast<const uint32_t*>(arow + (size_t)8 * (K >> 1) + ks * 32 +
-                                                          kb4 + 16);
+                a[3] = *reinterpret_cast<const uint32_t*>(arow8 + ks * 32 + kb4 + 16);
                 float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
                 asm volatile(
                     "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X."
